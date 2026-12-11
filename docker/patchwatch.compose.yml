@@ -1,0 +1,20 @@
+services:
+  patchwatch:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: patchwatch:local
+    container_name: asteroid-patchwatch
+    working_dir: /data
+    volumes:
+      - ../patchwatch-data:/data
+    environment:
+      # Asteroid's adapter fills these from the active LLM profile (global or
+      # task chain). The image stores no key and has no profile of its own.
+      PATCHWATCH_LLM_API_STYLE: ${PATCHWATCH_LLM_API_STYLE:-anthropic}
+      PATCHWATCH_LLM_BASE_URL: ${PATCHWATCH_LLM_BASE_URL:-https://api.anthropic.com}
+      PATCHWATCH_LLM_MODEL: ${PATCHWATCH_LLM_MODEL:-claude-sonnet-4-6}
+      PATCHWATCH_LLM_API_KEY: ${PATCHWATCH_LLM_API_KEY:-}
+    # CLI only, no ports. Examples:
+    #   docker compose -f docker/patchwatch.compose.yml run --rm patchwatch poll --n 1 --windows-version 24h2
+    #   docker compose -f docker/patchwatch.compose.yml run --rm patchwatch analyze CVE-2026-1234

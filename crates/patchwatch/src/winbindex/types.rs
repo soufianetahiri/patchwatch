@@ -25,9 +25,29 @@ pub struct UpdateInfo {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AssemblyIdentity {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub processor_architecture: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyInfo {
+    #[serde(default)]
+    pub assembly_identity: Option<AssemblyIdentity>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateMeta {
     #[serde(default)]
     pub update_info: Option<UpdateInfo>,
+    #[serde(default)]
+    pub assemblies: HashMap<String, AssemblyInfo>,
 }
 
 pub type Builds = HashMap<String, HashMap<String, UpdateMeta>>;
@@ -42,16 +62,43 @@ pub struct WinbindexEntry {
 }
 
 impl WinbindexEntry {
+    /// First assembly identity anywhere in the index. Some entries (runtime
+    /// assemblies shipped inside an app package) carry no `fileInfo`, only this.
+    fn first_assembly(&self) -> Option<&AssemblyIdentity> {
+        self.windows_versions
+            .as_ref()?
+            .values()
+            .flat_map(|kbs| kbs.values())
+            .flat_map(|meta| meta.assemblies.values())
+            .find_map(|a| a.assembly_identity.as_ref())
+    }
+
     pub fn arch(&self) -> Arch {
-        match self.file_info.as_ref().and_then(|f| f.machine_type) {
-            Some(34404) => Arch::X64,
-            Some(332) => Arch::X86,
-            Some(43620) => Arch::Arm64,
+        if let Some(mt) = self.file_info.as_ref().and_then(|f| f.machine_type) {
+            return match mt {
+                34404 => Arch::X64,
+                332 => Arch::X86,
+                43620 => Arch::Arm64,
+                _ => Arch::Unknown,
+            };
+        }
+        // Fall back to the assembly identity when fileInfo lacks machineType.
+        match self
+            .first_assembly()
+            .and_then(|a| a.processor_architecture.as_deref())
+        {
+            Some("amd64") => Arch::X64,
+            Some("x86") | Some("wow64") => Arch::X86,
+            Some("arm64") => Arch::Arm64,
             _ => Arch::Unknown,
         }
     }
+
     pub fn version(&self) -> Option<&str> {
-        self.file_info.as_ref().and_then(|f| f.version.as_deref())
+        self.file_info
+            .as_ref()
+            .and_then(|f| f.version.as_deref())
+            .or_else(|| self.first_assembly().and_then(|a| a.version.as_deref()))
     }
     pub fn timestamp(&self) -> Option<u64> {
         self.file_info.as_ref().and_then(|f| f.timestamp)

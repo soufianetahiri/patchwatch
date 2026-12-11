@@ -14,6 +14,17 @@ pub struct MsrcConfig {
     /// When unset, the highest `fixed_build_number` in the configured family wins.
     #[serde(default)]
     pub windows_version: Option<String>,
+    /// Windows release tokens offered by the web UI when starting an ingest. The
+    /// first one is the default when `windows_version` is unset.
+    #[serde(default = "default_windows_versions")]
+    pub windows_versions: Vec<String>,
+}
+
+fn default_windows_versions() -> Vec<String> {
+    ["26h2", "26h1", "25h2", "24h2", "23h2", "22h2", "21h2", "21h1", "20h2"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn default_windows_family() -> String {
@@ -24,6 +35,14 @@ fn default_windows_family() -> String {
 pub struct WinbindexConfig {
     pub base_url: String,
     pub user_agent: String,
+    /// Public Winbindex site used when the local mirror has no data or no pair.
+    /// Empty disables the fallback.
+    #[serde(default = "default_winbindex_fallback")]
+    pub fallback_base_url: String,
+}
+
+fn default_winbindex_fallback() -> String {
+    "https://winbindex.m417z.com".to_string()
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -31,6 +50,13 @@ pub struct LlmConfig {
     pub model_primary: String,
     pub model_fallback: String,
     pub api_key_env: String,
+    /// Provider root. Anthropic: appended with `/v1/messages`; OpenAI-compatible:
+    /// appended with `/v1/chat/completions` (unless it already ends in `/v1`).
+    #[serde(default = "default_llm_base_url")]
+    pub base_url: String,
+    /// Wire format: "anthropic" (default) or "openai" (vLLM/SGLang/OpenRouter/Ollama).
+    #[serde(default = "default_api_style")]
+    pub api_style: String,
     pub triage_top_n: u32,
     /// Maximum number of triage candidates to diff and feed into synthesis.
     #[serde(default = "default_max_diff_candidates")]
@@ -52,12 +78,13 @@ pub struct LlmConfig {
     pub analyze_exploited: bool,
 }
 
-fn default_max_diff_candidates() -> usize { 5 }
-fn default_deep_analysis_top_n() -> usize { 10 }
+fn default_max_diff_candidates() -> usize { 5 }fn default_deep_analysis_top_n() -> usize { 10 }
 fn default_min_cvss_score() -> f64 { 9.0 }
 fn default_triage_exploited() -> bool { true }
 fn default_min_cvss_score_analyze() -> f64 { 9.0 }
 fn default_analyze_exploited() -> bool { true }
+fn default_llm_base_url() -> String { "https://api.anthropic.com".to_string() }
+fn default_api_style() -> String { "anthropic".to_string() }
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -191,6 +218,25 @@ impl Config {
                 output_dir: expand_tilde(output_dir),
             },
         };
+        // Container-friendly overrides: the same image can point at Anthropic, an
+        // OpenAI-compatible gateway, or the lab's local qwen/vLLM server without a
+        // rebuild. Empty values are ignored.
+        if let Ok(v) = std::env::var("PATCHWATCH_LLM_BASE_URL") {
+            if !v.trim().is_empty() {
+                cfg.llm.base_url = v;
+            }
+        }
+        if let Ok(v) = std::env::var("PATCHWATCH_LLM_API_STYLE") {
+            if !v.trim().is_empty() {
+                cfg.llm.api_style = v;
+            }
+        }
+        if let Ok(v) = std::env::var("PATCHWATCH_LLM_MODEL") {
+            if !v.trim().is_empty() {
+                cfg.llm.model_primary = v.clone();
+                cfg.llm.model_fallback = v;
+            }
+        }
         Ok(cfg)
     }
 }

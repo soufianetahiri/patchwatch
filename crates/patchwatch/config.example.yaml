@@ -6,6 +6,7 @@ msrc:
   # Pin KB picks to a specific Windows version token (e.g. "26h1", "24h2", "23h2").
   # If omitted, picks the highest available build for the configured OS family.
   #windows_version: "26h1"
+  #windows_versions: ["26h2", "26h1", "25h2", "24h2", "23h2", "22h2", "21h2", "21h1", "20h2"]
 
 kb_enumeration:
   support_base_url: "https://support.microsoft.com"
@@ -22,6 +23,16 @@ llm:
   model_primary: "claude-sonnet-4-6"
   model_fallback: "claude-haiku-4-5-20251001"
   api_key_env: "ANTHROPIC_API_KEY"
+  # Wire format: "anthropic" (default) or "openai" for any OpenAI-compatible
+  # endpoint (vLLM/SGLang/Ollama/OpenRouter). Env overrides:
+  # PATCHWATCH_LLM_API_STYLE, PATCHWATCH_LLM_BASE_URL, PATCHWATCH_LLM_MODEL.
+  api_style: "anthropic"
+  base_url: "https://api.anthropic.com"
+  # Local qwen / lab engine example:
+  # api_style: "openai"
+  # base_url: "http://host.docker.internal:8092"
+  # api_key_env: "OPENAI_API_KEY"   # unset is fine for a local server
+  # model_primary: "<served model name>"
   triage_top_n: 5
   max_diff_candidates: 5
   # Minimum CVSS base score to trigger LLM triage during `poll`. Set to 0.0 to triage every CVE.

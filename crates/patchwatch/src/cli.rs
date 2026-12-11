@@ -8,6 +8,18 @@ pub struct Cli {
     #[arg(long, default_value = "crates/patchwatch/config.example.yaml")]
     pub config: PathBuf,
 
+    /// LLM wire format: anthropic | openai (overrides PATCHWATCH_LLM_API_STYLE and config)
+    #[arg(long, global = true)]
+    pub llm_api_style: Option<String>,
+
+    /// LLM endpoint root, e.g. http://host.docker.internal:8094 (overrides env/config)
+    #[arg(long, global = true)]
+    pub llm_base_url: Option<String>,
+
+    /// Model name sent to the provider (overrides env/config)
+    #[arg(long, global = true)]
+    pub llm_model: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -27,6 +39,21 @@ pub enum Command {
         /// Limit to a specific release-number, e.g. "2026-Apr"
         #[arg(long)]
         release: Option<String>,
+        /// Pin the KB pick to a Windows release token (e.g. 24h2, 25h2)
+        #[arg(long)]
+        windows_version: Option<String>,
+        /// OS family for the KB pick (e.g. "windows 11", "windows server 2022")
+        #[arg(long)]
+        windows_family: Option<String>,
+    },
+    /// List the Windows versions the KB picker accepts (for a UI dropdown)
+    Versions {
+        /// Filter by OS family (e.g. "windows 11", "windows 10")
+        #[arg(long)]
+        family: Option<String>,
+        /// JSON output: {"families":[{"family":..., "versions":[...]}]}
+        #[arg(long)]
+        json: bool,
     },
     /// Run diff + LLM analysis on a single ingested CVE.
     Analyze {

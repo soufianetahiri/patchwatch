@@ -120,6 +120,8 @@ pub struct FindingRow {
     pub old_snippet: String,
     pub new_snippet: String,
     pub patch_summary: String,
+    pub suggested_name: String,
+    pub renames: Vec<crate::triage::deep_analysis::SymbolRename>,
 }
 
 pub struct DiffJobRow {
@@ -145,7 +147,17 @@ impl Db {
     pub fn open(path: &Path, pool_size: usize) -> Result<Self> {
         // Bootstrap schema synchronously on a direct connection before creating pool.
         let conn = Connection::open(path)?;
+        // The store may live on a 9p/Windows bind mount where WAL's sidecar files
+        // are invisible to other containers (the platform UI then sees stale data or
+        // cannot open the DB at all). Force a rollback journal; if another process
+        // currently holds the store, the pragma is a no-op and the next open retries.
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
+        let _ = conn.query_row::<String, _, _>("PRAGMA journal_mode=DELETE", [], |r| r.get(0));
         conn.execute_batch(DDL)?;
+        // Additive migrations for stores created before these columns existed.
+        // Ignored errors mean the column is already present.
+        let _ = conn.execute("ALTER TABLE function_findings ADD COLUMN suggested_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE function_findings ADD COLUMN renames_json TEXT", []);
         drop(conn);
 
         let cfg = deadpool_sqlite::Config::new(path);
@@ -174,7 +186,13 @@ impl Db {
 
     pub async fn open_in_memory_async() -> Result<Self> {
         let db = Self::open_in_memory()?;
-        db.with_conn(|c| c.execute_batch(DDL)).await?;
+        db.with_conn(|c| {
+            c.execute_batch(DDL)?;
+            let _ = c.execute("ALTER TABLE function_findings ADD COLUMN suggested_name TEXT", []);
+            let _ = c.execute("ALTER TABLE function_findings ADD COLUMN renames_json TEXT", []);
+            Ok(())
+        })
+        .await?;
         Ok(db)
     }
 
@@ -375,7 +393,9 @@ impl Db {
                  FROM cves c \
                  LEFT JOIN cve_kbs ck ON ck.cve_id = c.cve_id \
                  LEFT JOIN kb_enumerations ke ON ke.kb_id = ck.kb_id \
-                 WHERE c.cve_id = ?1",
+                 WHERE c.cve_id = ?1 \
+                 ORDER BY file_count DESC, ck.kb_id \
+                 LIMIT 1",
             )?;
             let mut rows = stmt.query_map([&cve_id], |row| {
                 let exploited: Option<i64> = row.get(6)?;
@@ -468,6 +488,183 @@ impl Db {
                 Ok(Ranking { filename: row.get(0)?, confidence: row.get(1)?, reasoning: row.get(2)? })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await
+    }
+
+    // --- Operator guidance (live steering) ---
+
+    /// Read the guidance queued for this CVE without consuming it (used to extract
+    /// hinted binary names before triage).
+    pub async fn peek_notes(&self, cve_id: &str) -> Result<String> {
+        let cve_id = cve_id.to_owned();
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT note FROM operator_notes WHERE cve_id = ?1 AND consumed_at IS NULL ORDER BY id",
+            )?;
+            let rows = stmt.query_map([&cve_id], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.join("\n- "))
+        })
+        .await
+    }
+
+    /// Every note ever queued for this CVE, consumed or not. Used by the hint
+    /// verification pass, which is a check of the analyst's claims rather than
+    /// one-shot guidance, so it must keep working on later re-runs.
+    pub async fn get_all_notes(&self, cve_id: &str) -> Result<String> {
+        let cve_id = cve_id.to_owned();
+        self.with_conn(move |c| {
+            let mut stmt =
+                c.prepare("SELECT note FROM operator_notes WHERE cve_id = ?1 ORDER BY id")?;
+            let rows = stmt.query_map([&cve_id], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.join("\n- "))
+        })
+        .await
+    }
+
+    /// Take the guidance queued for this CVE and mark it consumed. The returned
+    /// text is appended to the next LLM stage's system prompt.
+    pub async fn take_notes(&self, cve_id: &str) -> Result<String> {
+        let cve_id = cve_id.to_owned();
+        self.with_conn(move |c| {
+            let tx = c.transaction()?;
+            let mut notes = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, note FROM operator_notes \
+                     WHERE cve_id = ?1 AND consumed_at IS NULL ORDER BY id",
+                )?;
+                let rows = stmt.query_map([&cve_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    notes.push(row?);
+                }
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            for (id, _) in &notes {
+                tx.execute(
+                    "UPDATE operator_notes SET consumed_at = ?2 WHERE id = ?1",
+                    rusqlite::params![id, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(notes
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect::<Vec<_>>()
+                .join("\n- "))
+        })
+        .await
+    }
+
+    // --- Hint verification ---
+
+    /// Public context gathered by the integrating platform's research stage.
+    /// The table is created by that platform, so a missing table simply means
+    /// research has not run for this CVE.
+    pub async fn get_web_context(
+        &self,
+        cve_id: &str,
+    ) -> Result<Vec<crate::analyze::web_context::WebSource>> {
+        let cve_id = cve_id.to_owned();
+        self.with_conn(move |c| {
+            let mut stmt = match c.prepare(
+                "SELECT query, COALESCE(title,''), url, COALESCE(description,'') \
+                 FROM web_context WHERE cve_id = ?1 ORDER BY id",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Ok(Vec::new()),
+            };
+            let rows = stmt.query_map([&cve_id], |row| {
+                Ok(crate::analyze::web_context::WebSource {
+                    query: row.get(0)?,
+                    title: row.get(1)?,
+                    url: row.get(2)?,
+                    description: row.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+    /// Replace the stored hint verdicts for a CVE with the current run's results.
+    pub async fn replace_hint_checks(
+        &self,
+        cve_id: &str,
+        checks: &[crate::analyze::hints::HintCheck],
+    ) -> Result<()> {
+        let cve_id = cve_id.to_owned();
+        let rows: Vec<(String, String, String, String)> = checks
+            .iter()
+            .map(|ch| {
+                (
+                    ch.entity.clone(),
+                    ch.kind.as_str().to_string(),
+                    ch.status.as_str().to_string(),
+                    ch.evidence.clone(),
+                )
+            })
+            .collect();
+        let now = chrono::Utc::now().to_rfc3339();
+        self.with_conn(move |c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM hint_checks WHERE cve_id = ?1", [&cve_id])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO hint_checks (cve_id, entity, kind, status, evidence, created_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                )?;
+                for (entity, kind, status, evidence) in &rows {
+                    stmt.execute(rusqlite::params![cve_id, entity, kind, status, evidence, now])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Load the hint verdicts from the last analyze pass for a CVE.
+    pub async fn get_hint_checks(
+        &self,
+        cve_id: &str,
+    ) -> Result<Vec<crate::analyze::hints::HintCheck>> {
+        use crate::analyze::hints::{HintCheck, HintKind, HintStatus};
+        let cve_id = cve_id.to_owned();
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT entity, kind, status, COALESCE(evidence,'') \
+                 FROM hint_checks WHERE cve_id = ?1 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([&cve_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (entity, kind, status, evidence) = row?;
+                let kind = match kind.as_str() {
+                    "binary" => HintKind::Binary,
+                    _ => HintKind::Symbol,
+                };
+                let status = match status.as_str() {
+                    "found" => HintStatus::Found,
+                    "not-diffed" => HintStatus::NotDiffed,
+                    _ => HintStatus::Absent,
+                };
+                out.push(HintCheck {
+                    entity,
+                    kind,
+                    status,
+                    evidence,
+                });
+            }
+            Ok(out)
         })
         .await
     }
@@ -571,6 +768,12 @@ impl Db {
         let filename = filename.to_owned();
         let findings = da.findings.clone();
         let patch_summary = da.patch_summary.clone();
+        // Serialize outside the blocking closure so a serde error cannot leak into
+        // the rusqlite error type.
+        let renames_json: Vec<String> = findings
+            .iter()
+            .map(|f| serde_json::to_string(&f.renames).unwrap_or_else(|_| "[]".into()))
+            .collect();
         let now = chrono::Utc::now().to_rfc3339();
         self.with_conn(move |c| {
             let tx = c.transaction()?;
@@ -578,17 +781,20 @@ impl Db {
                 let mut stmt = tx.prepare(
                     "INSERT INTO function_findings \
                      (cve_id, filename, function_name, relevance, summary, old_snippet, \
-                      new_snippet, patch_summary, created_at) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+                      new_snippet, patch_summary, suggested_name, renames_json, created_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) \
                      ON CONFLICT(cve_id, filename, function_name) DO UPDATE SET \
                        relevance=excluded.relevance, summary=excluded.summary, \
                        old_snippet=excluded.old_snippet, new_snippet=excluded.new_snippet, \
-                       patch_summary=excluded.patch_summary, created_at=excluded.created_at",
+                       patch_summary=excluded.patch_summary, \
+                       suggested_name=excluded.suggested_name, \
+                       renames_json=excluded.renames_json, created_at=excluded.created_at",
                 )?;
-                for f in &findings {
+                for (i, f) in findings.iter().enumerate() {
                     stmt.execute(rusqlite::params![
                         cve_id, filename, f.name, f.relevance, f.summary,
-                        f.old_snippet, f.new_snippet, patch_summary, now
+                        f.old_snippet, f.new_snippet, patch_summary,
+                        f.suggested_name, renames_json[i], now
                     ])?;
                 }
             }
@@ -603,12 +809,14 @@ impl Db {
         self.with_conn(move |c| {
             let mut stmt = c.prepare(
                 "SELECT cve_id, filename, function_name, relevance, summary, \
-                 old_snippet, new_snippet, patch_summary \
+                 old_snippet, new_snippet, patch_summary, \
+                 COALESCE(suggested_name,''), COALESCE(renames_json,'[]') \
                  FROM function_findings \
                  WHERE cve_id = ?1 \
                  ORDER BY filename, relevance DESC",
             )?;
             let rows = stmt.query_map([&cve_id], |row| {
+                let renames_json: String = row.get(9)?;
                 Ok(FindingRow {
                     cve_id: row.get(0)?,
                     filename: row.get(1)?,
@@ -618,6 +826,8 @@ impl Db {
                     old_snippet: row.get(5)?,
                     new_snippet: row.get(6)?,
                     patch_summary: row.get(7)?,
+                    suggested_name: row.get(8)?,
+                    renames: serde_json::from_str(&renames_json).unwrap_or_default(),
                 })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -667,6 +877,18 @@ impl Db {
             c.execute(
                 "UPDATE diff_jobs SET status=?1, error=?2, finished_at=?3 WHERE id=?4",
                 rusqlite::params![status, error, finished_at, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_diff_job_report_path(&self, id: i64, path: &str) -> Result<()> {
+        let path = path.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE diff_jobs SET report_path=?1 WHERE id=?2",
+                rusqlite::params![path, id],
             )?;
             Ok(())
         })

@@ -105,9 +105,39 @@ CREATE TABLE IF NOT EXISTS function_findings (
   old_snippet TEXT,
   new_snippet TEXT,
   patch_summary TEXT,
+  suggested_name TEXT,
+  renames_json TEXT,
   created_at TEXT,
   PRIMARY KEY (cve_id, filename, function_name)
 );
+
+-- Analyst guidance queued while a run is in progress. The pipeline consumes the
+-- pending notes at the next LLM stage and appends them to that stage's prompt.
+CREATE TABLE IF NOT EXISTS operator_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cve_id TEXT NOT NULL,
+  note TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_operator_notes_pending
+  ON operator_notes(cve_id, consumed_at);
+
+-- Deterministic verdicts for operator hints, checked against the diff set of the
+-- last run: whether each named binary/symbol was actually found, absent, or in a
+-- binary that was never diffed. Rewritten on every analyze pass.
+CREATE TABLE IF NOT EXISTS hint_checks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cve_id TEXT NOT NULL,
+  entity TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  evidence TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hint_checks_cve ON hint_checks(cve_id);
 
 CREATE TABLE IF NOT EXISTS triage_cache (
   cache_key TEXT PRIMARY KEY,

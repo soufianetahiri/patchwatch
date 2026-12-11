@@ -4,6 +4,18 @@ use crate::triage::{AnthropicClient, synthesis::RankedFunction};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+/// A name the model proposes for an identifier it read in the decompiled code.
+/// Generic: applies to FUN_/sub_ functions and param_/local_/vN variables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolRename {
+    pub old: String,
+    pub new: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub rationale: String,
+}
+
 /// A single function's deep analysis finding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionFinding {
@@ -16,6 +28,12 @@ pub struct FunctionFinding {
     pub old_snippet: String,
     /// Key changed lines from the post-patch decompilation.
     pub new_snippet: String,
+    /// Human-readable name for the analyzed function, derived from behaviour.
+    #[serde(default)]
+    pub suggested_name: String,
+    /// Renames for the identifiers seen in the provided code.
+    #[serde(default)]
+    pub renames: Vec<SymbolRename>,
 }
 
 /// Result of the Stage 2 deep analysis pass for a single binary.
@@ -38,7 +56,11 @@ const DEEP_ANALYSIS_SYSTEM_PROMPT: &str = "You are a Windows security researcher
 binary patch analysis. You will be given before/after decompiled function code for a set of \
 changed functions and the CVE they relate to. For each function, assess whether it contains \
 the security fix, explain what changed, and extract the key changed lines as snippets. \
-Output strict JSON with no extra text.";
+You also name code: when the decompiler only knows FUN_/sub_/param_/local_/vN identifiers, \
+propose a short, concrete, human-readable name based on what the code actually does \
+(for example UlPrepareRangeReply, ParseUrlAuthority, rangeCount). Never guess a vendor \
+symbol you cannot derive from behaviour; keep names ASCII and use PascalCase for functions \
+and camelCase for variables. Output strict JSON with no extra text.";
 
 /// Select functions for deep analysis from the Stage 1 ranked list and the DiffIndex.
 ///
@@ -132,16 +154,25 @@ pub fn build_deep_analysis_prompt(
           \"findings\": [\n\
             {\n\
               \"name\": \"...\",\n\
+              \"suggested_name\": \"...\",\n\
               \"relevance\": 0.0,\n\
               \"summary\": \"...\",\n\
               \"old_snippet\": \"...\",\n\
-              \"new_snippet\": \"...\"\n\
+              \"new_snippet\": \"...\",\n\
+              \"renames\": [\n\
+                {\"old\": \"FUN_140037fb0\", \"new\": \"UlPrepareRangeReply\", \"kind\": \"function\", \"rationale\": \"...\"}\n\
+              ]\n\
             }\n\
           ],\n\
           \"patch_summary\": \"...\"\n\
         }\n\
         findings: one entry per function, ordered by relevance descending.\n\
         old_snippet/new_snippet: the key changed lines only (not the full function).\n\
+        suggested_name: a human-readable name for this function derived from its behaviour \
+        (empty if it already has a meaningful vendor name).\n\
+        renames: identifiers that appear in the provided code and deserve a better name \
+        (FUN_/sub_ functions, param_N/local_N/vN variables). Only names present in the code; \
+        kind is \"function\" or \"variable\"; keep the list short and useful.\n\
         patch_summary: a consolidated description of what this binary's patch does \
         in the context of the CVE.",
     );
@@ -162,7 +193,7 @@ impl AnthropicClient {
             });
         }
         let prompt = build_deep_analysis_prompt(cve, binary, functions);
-        let raw = self.complete(DEEP_ANALYSIS_SYSTEM_PROMPT, &prompt, 8192).await?;
+        let raw = self.complete(DEEP_ANALYSIS_SYSTEM_PROMPT, &prompt, 16384).await?;
         let json_start = raw.find('{').unwrap_or(0);
         let json_end = raw.rfind('}').map(|i| i + 1).unwrap_or(raw.len());
         let env: DeepAnalysisEnvelope = serde_json::from_str(&raw[json_start..json_end])?;

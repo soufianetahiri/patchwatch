@@ -19,3 +19,6 @@ crates/patchwatch/config.yaml
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Local Winbindex mirror (gh-pages data/), served on 127.0.0.1:8088.
+winbindex/

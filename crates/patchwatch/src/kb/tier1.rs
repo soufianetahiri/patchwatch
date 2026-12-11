@@ -87,14 +87,23 @@ pub fn extract_file_information_csv_links(article_body_html: &str) -> Vec<String
         let Some(href) = el.value().attr("href") else {
             continue;
         };
+        // The 2026 KB template moved the signal out of the anchor: it now reads
+        // "Download the file information for <a>cumulative update KB...</a>", so the
+        // anchor text alone ("cumulative update KB...") no longer contains "file
+        // information". Include the text node immediately before the anchor.
         let text = el.text().collect::<String>().to_ascii_lowercase();
-        if !text.contains("file information") {
+        let mut hay = text.clone();
+        if let Some(prev) = el.prev_sibling().and_then(|n| n.value().as_text().map(|t| t.to_string())) {
+            hay.push(' ');
+            hay.push_str(&prev.to_ascii_lowercase());
+        }
+        if !hay.contains("file information") {
             continue;
         }
-        if text.contains("hash") {
+        if hay.contains("hash") {
             continue;
         }
-        if text.contains("ssu") || text.contains("servicing stack") {
+        if hay.contains("ssu") || hay.contains("servicing stack") {
             continue;
         }
         out.push(href.to_string());
@@ -148,6 +157,23 @@ mod tests {
         "#;
         let links = extract_file_information_csv_links(html);
         assert_eq!(links.len(), 1);
+    }
+
+    #[test]
+    fn extractor_reads_the_2026_template_where_the_signal_is_before_the_anchor() {
+        // Since late 2026 the KB page reads "Download the file information for
+        // <a>cumulative update KB...</a>" - the anchor text no longer says "file
+        // information". The immediate preceding text node carries the signal.
+        let html = r#"
+            <p><span><img alt="Download"></span> Download the file information for
+                <a href="https://go.microsoft.com/fwlink/?LinkId=2391711">cumulative update KB5135566</a>.</p>
+            <p>Download the file information for
+                <a href="https://go.microsoft.com/fwlink/?LinkId=2390822">SSU (KB5135565)</a>.</p>
+            <p>File hashes:
+                <a href="https://go.microsoft.com/fwlink/?LinkId=9999999">hash list</a></p>
+        "#;
+        let links = extract_file_information_csv_links(html);
+        assert_eq!(links, vec!["https://go.microsoft.com/fwlink/?LinkId=2391711"]);
     }
 
     #[tokio::test]

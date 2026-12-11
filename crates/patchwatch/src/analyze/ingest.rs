@@ -53,6 +53,7 @@ pub fn pick_desktop_kb(
 ) -> Option<(String, String)> {
     let family_token = windows_family.to_ascii_lowercase();
     let version_token = windows_version.map(|v| v.to_ascii_lowercase());
+    let server_family = family_token.contains("server");
 
     let has_numeric_kb = |p: &AffectedProduct| -> bool {
         p.kb_articles
@@ -66,7 +67,7 @@ pub fn pick_desktop_kb(
         let name = p.product.as_deref().unwrap_or("").to_ascii_lowercase();
         name.contains(&family_token)
             && version_token.as_deref().map_or(true, |v| name.contains(v))
-            && !name.contains("server")
+            && (server_family || !name.contains("server"))
             && !name.contains("arm64")
             && !name.contains("arm-based")
             && !name.contains("iot")
@@ -332,14 +333,13 @@ pub async fn ingest_cve(
     }
 
     info!(%cve_id, score, exploited, "INGEST step 3: triage");
-    let api_key = std::env::var(&cfg.llm.api_key_env)
-        .map_err(|_| anyhow!("env var {} not set", cfg.llm.api_key_env))?;
-    let an = AnthropicClient::new(
-        api_key,
-        "https://api.anthropic.com",
-        &cfg.llm.model_primary,
-        http.clone(),
-    );
+    let an = AnthropicClient::from_config(cfg, http.clone())?;
+    // Step log for the UI's analysis view.
+    let mut an = an;
+    an.set_context(cve_id, &cfg.storage.base_dir.join("logs"));
+    an.set_stage("triage", &kb_id);
+    let guidance = db.take_notes(cve_id).await.unwrap_or_default();
+    an.set_guidance(&guidance);
 
     // For triage we need the actual file list. Use the freshly enumerated one, or reload from DB.
     let files_for_triage = match enumeration {

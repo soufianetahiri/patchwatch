@@ -13,6 +13,8 @@ use tracing::info;
 
 pub struct WinbindexClient {
     base_url: String,
+    /// Public Winbindex site, tried when the local mirror has no data or no pair.
+    fallback_base_url: Option<String>,
     http: Client,
 }
 
@@ -47,17 +49,40 @@ impl WinbindexClient {
     pub fn new(base_url: impl Into<String>, http: Client) -> Self {
         Self {
             base_url: base_url.into(),
+            fallback_base_url: None,
             http,
         }
+    }
+
+    /// Enables the public Winbindex fallback. An empty URL leaves it disabled.
+    pub fn with_fallback(mut self, fallback_base_url: impl Into<String>) -> Self {
+        let url = fallback_base_url.into();
+        if !url.trim().is_empty() {
+            self.fallback_base_url = Some(url);
+        }
+        self
+    }
+
+    pub fn fallback_base(&self) -> Option<&str> {
+        self.fallback_base_url.as_deref()
     }
 
     pub async fn fetch_file_data(
         &self,
         filename: &str,
     ) -> Result<HashMap<String, WinbindexEntry>> {
+        self.fetch_file_data_from(&self.base_url, filename).await
+    }
+
+    /// Fetches the per-filename index from a specific Winbindex base URL.
+    pub async fn fetch_file_data_from(
+        &self,
+        base_url: &str,
+        filename: &str,
+    ) -> Result<HashMap<String, WinbindexEntry>> {
         let url = format!(
             "{}/data/by_filename_compressed/{}.json.gz",
-            self.base_url.trim_end_matches('/'),
+            base_url.trim_end_matches('/'),
             filename.to_ascii_lowercase()
         );
         info!(%url, "fetching winbindex");
@@ -130,13 +155,18 @@ pub fn select_pair(
 
     // Level 1: KB number match
     if let Some(patched) = arch_entries.iter().find(|v| v.appears_in_kb(kb_id)).copied() {
-        let patched_rev = parse_revision(patched.version()?)?;
-        let prev = arch_entries.iter()
-            .filter(|&&v| !std::ptr::eq(v, patched))
-            .filter_map(|v| { let r = parse_revision(v.version()?)?; (r < patched_rev).then_some((r, *v)) })
-            .max_by_key(|(r, _)| *r)
-            .map(|(_, v)| v.clone())?;
-        return Some(PatchPair { patched: patched.clone(), previous: prev, confidence: PairConfidence::ExactKb });
+        if let Some(patched_rev) = patched.version().and_then(parse_revision) {
+            if let Some(prev) = arch_entries.iter()
+                .filter(|&&v| !std::ptr::eq(v, patched))
+                .filter_map(|v| { let r = parse_revision(v.version()?)?; (r < patched_rev).then_some((r, *v)) })
+                .max_by_key(|(r, _)| *r)
+                .map(|(_, v)| v.clone())
+            {
+                return Some(PatchPair { patched: patched.clone(), previous: prev, confidence: PairConfidence::ExactKb });
+            }
+        }
+        // No version or no older sibling: fall through to the other levels
+        // instead of giving up (the KB entry may be the only indexed revision).
     }
 
     // Level 2: exact version match from KB CSV.
@@ -145,13 +175,16 @@ pub fn select_pair(
     if let Some(ver) = fallback_version {
         let ver_bare = bare_version(ver);
         if let Some(patched) = arch_entries.iter().find(|v| v.version().map(bare_version) == Some(ver_bare)).copied() {
-            let patched_rev = parse_revision(patched.version()?)?;
-            let prev = arch_entries.iter()
-                .filter(|&&v| !std::ptr::eq(v, patched))
-                .filter_map(|v| { let r = parse_revision(v.version()?)?; (r < patched_rev).then_some((r, *v)) })
-                .max_by_key(|(r, _)| *r)
-                .map(|(_, v)| v.clone())?;
-            return Some(PatchPair { patched: patched.clone(), previous: prev, confidence: PairConfidence::VersionFallback });
+            if let Some(patched_rev) = patched.version().and_then(parse_revision) {
+                if let Some(prev) = arch_entries.iter()
+                    .filter(|&&v| !std::ptr::eq(v, patched))
+                    .filter_map(|v| { let r = parse_revision(v.version()?)?; (r < patched_rev).then_some((r, *v)) })
+                    .max_by_key(|(r, _)| *r)
+                    .map(|(_, v)| v.clone())
+                {
+                    return Some(PatchPair { patched: patched.clone(), previous: prev, confidence: PairConfidence::VersionFallback });
+                }
+            }
         }
     }
 
@@ -312,5 +345,47 @@ mod tests {
             "newer OS branch should win even with lower revision");
         assert_eq!(pair.previous.version(), Some("10.0.28000.2085"));
         assert_eq!(pair.confidence, PairConfidence::Approximate);
+    }
+
+    /// A KB entry with no `version` in fileInfo must not abort pairing: other
+    /// revisioned builds of the same arch still form an approximate pair.
+    #[test]
+    fn kb_entry_without_version_falls_through_to_approximate() {
+        use crate::winbindex::types::{FileInfo, UpdateMeta};
+
+        fn entry(version: Option<&str>, timestamp: u64, in_kb: bool) -> WinbindexEntry {
+            let mut versions = HashMap::new();
+            if in_kb {
+                let mut kbs = HashMap::new();
+                kbs.insert(
+                    "KB5143579".to_string(),
+                    UpdateMeta { update_info: None, assemblies: HashMap::new() },
+                );
+                versions.insert("11-24H2".to_string(), kbs);
+            }
+            WinbindexEntry {
+                file_info: Some(FileInfo {
+                    size: Some(1),
+                    md5: None,
+                    sha1: None,
+                    sha256: None,
+                    machine_type: Some(34404),
+                    timestamp: Some(timestamp),
+                    virtual_size: Some(0x1000),
+                    version: version.map(str::to_string),
+                    description: None,
+                }),
+                windows_versions: if versions.is_empty() { None } else { Some(versions) },
+            }
+        }
+
+        let mut map = HashMap::new();
+        map.insert("kb".to_string(), entry(None, 3000, true));
+        map.insert("older".to_string(), entry(Some("10.0.26100.9711"), 2000, false));
+        map.insert("older2".to_string(), entry(Some("10.0.26100.9270"), 1000, false));
+
+        let pair = select_pair(&map, "KB5143579", Arch::X64, None).expect("pair");
+        assert_eq!(pair.confidence, PairConfidence::Approximate);
+        assert_eq!(pair.patched.version(), Some("10.0.26100.9711"));
     }
 }

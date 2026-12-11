@@ -1,0 +1,8 @@
+target/
+winbindex/.git/
+winbindex/.github/
+.env
+*.db
+*.db-wal
+*.db-shm
+patchwatch-data/

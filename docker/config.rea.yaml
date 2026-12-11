@@ -1,0 +1,50 @@
+msrc:
+  sug_base_url: "https://api.msrc.microsoft.com/sug/v2.0"
+  language: "en-US"
+  windows_family: "windows 11"
+  windows_version: "24h2"
+  windows_versions: ["26h2", "26h1", "25h2", "24h2", "23h2", "22h2", "21h2", "21h1", "20h2"]
+
+kb_enumeration:
+  support_base_url: "https://support.microsoft.com"
+
+update_catalog:
+  base_url: "https://catalog.update.microsoft.com"
+  user_agent: "patchwatch/0.0.1"
+
+winbindex:
+  base_url: "http://127.0.0.1:8088"
+  # Public site used when the local mirror has no data or no pair (empty disables).
+  fallback_base_url: "https://winbindex.m417z.com"
+  user_agent: "patchwatch/0.0.1"
+
+llm:
+  model_primary: "claude-sonnet-4-6"
+  model_fallback: "claude-haiku-4-5-20251001"
+  api_key_env: "ANTHROPIC_API_KEY"
+  api_style: "anthropic"
+  base_url: "https://api.anthropic.com"
+  triage_top_n: 5
+  max_diff_candidates: 5
+  deep_analysis_top_n: 10
+  min_cvss_score: 9.0
+  triage_exploited: true
+  min_cvss_score_analyze: 9.0
+  analyze_exploited: true
+
+diff_engine:
+  mode: local
+  # REA's virtualenv carries the ghidriff entrypoint; Ghidra comes from the base image.
+  ghidriff_bin: "/opt/venv/bin/ghidriff"
+  ghidra_install_dir: "/opt/ghidra"
+  output_dir: "/data/ghidriff"
+
+storage:
+  base_dir: "/data"
+
+web:
+  bind_addr: "127.0.0.1:8765"
+  csrf_secret_env: "PATCHWATCH_CSRF_SECRET"
+  page_size: 25
+  allow_non_loopback: false
+  db_pool_size: 8

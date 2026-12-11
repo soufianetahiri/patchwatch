@@ -1,0 +1,55 @@
+msrc:
+  sug_base_url: "https://api.msrc.microsoft.com/sug/v2.0"
+  language: "en-US"
+  windows_family: "windows 11"
+  # Default KB pick; override per run with `poll --windows-version 25h2`.
+  windows_version: "24h2"
+  windows_versions: ["26h2", "26h1", "25h2", "24h2", "23h2", "22h2", "21h2", "21h1", "20h2"]
+
+kb_enumeration:
+  support_base_url: "https://support.microsoft.com"
+
+update_catalog:
+  base_url: "https://catalog.update.microsoft.com"
+  user_agent: "patchwatch/0.0.1"
+
+winbindex:
+  # Served inside the container by the entrypoint from /app/winbindex.
+  base_url: "http://127.0.0.1:8088"
+  user_agent: "patchwatch/0.0.1"
+
+llm:
+  model_primary: "claude-sonnet-4-6"
+  model_fallback: "claude-haiku-4-5-20251001"
+  api_key_env: "ANTHROPIC_API_KEY"
+  # "anthropic" or "openai" (any OpenAI-compatible endpoint: vLLM/SGLang/Ollama,
+  # the lab's qwen engine, OpenRouter, ...). Override without rebuilding:
+  #   PATCHWATCH_LLM_API_STYLE=openai
+  #   PATCHWATCH_LLM_BASE_URL=http://host.docker.internal:8092
+  #   PATCHWATCH_LLM_MODEL=<served model name>
+  api_style: "anthropic"
+  base_url: "https://api.anthropic.com"
+  triage_top_n: 5
+  max_diff_candidates: 5
+  deep_analysis_top_n: 10
+  min_cvss_score: 9.0
+  triage_exploited: true
+  min_cvss_score_analyze: 9.0
+  analyze_exploited: true
+
+diff_engine:
+  mode: local
+  ghidriff_bin: "ghidriff"
+  ghidra_install_dir: "/opt/ghidra_12.2_PUBLIC"
+  output_dir: "/data/ghidriff"
+
+storage:
+  base_dir: "/data"
+
+# Unused by this image (no web UI is started), kept so a shared config parses.
+web:
+  bind_addr: "127.0.0.1:8765"
+  csrf_secret_env: "PATCHWATCH_CSRF_SECRET"
+  page_size: 25
+  allow_non_loopback: false
+  db_pool_size: 8

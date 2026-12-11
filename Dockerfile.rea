@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+#
+# PatchWatch built ON the REA image, so it reuses the Ghidra 12.2, JDK and Python
+# runtime that Asteroid already ships (rex/ in this repository) instead of packing a
+# second Ghidra. Only ghidriff + pyghidra and the PatchWatch binary/mirror are added.
+
+FROM rust:1.93-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --bin patchwatch
+
+FROM asteroid-rea:local
+
+ENV GHIDRA_INSTALL_DIR=/opt/ghidra
+# ghidriff 1.1.0 + pyghidra 3.x match the Ghidra 12.2 that REA installs.
+RUN /opt/venv/bin/pip install --no-cache-dir --upgrade --force-reinstall \
+      "pyghidra>=3.0,<4" "ghidriff==1.1.0" \
+ && /opt/venv/bin/pip check
+
+# ILSpy decompilation (C#) for managed assemblies. The upstream ilspycmd tool for
+# Debian 12 stops at 9.1: the 10.x packages are not dotnet-tools, and 11.x ships a
+# self-contained apphost that requires glibc 2.38 (this base image has 2.36). Build a
+# small framework-dependent CLI against the latest ICSharpCode.Decompiler on .NET 10
+# instead; it exposes the same `ilspycmd [-t Type] assembly` interface.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libicu72 curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet.sh \
+ && bash /tmp/dotnet.sh --channel 10.0 --install-dir /usr/share/dotnet \
+ && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
+ && dotnet --version
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
+COPY docker/ilspy-shim/ /opt/ilspy-shim/
+RUN set -eux; \
+    cd /opt/ilspy-shim; \
+    dotnet publish -c Release -o /opt/ilspy-shim/out; \
+    printf '#!/bin/sh\nexec /usr/share/dotnet/dotnet /opt/ilspy-shim/out/shim.dll "$@"\n' > /usr/local/bin/ilspycmd; \
+    chmod 0755 /usr/local/bin/ilspycmd; \
+    ilspycmd --version
+
+COPY --from=build /src/target/release/patchwatch /app/patchwatch
+COPY winbindex /app/winbindex
+COPY docker/config.rea.yaml /app/config.yaml
+COPY docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod 0755 /app/patchwatch /app/entrypoint.sh \
+ && printf '#!/bin/sh\nexec /app/patchwatch --config /app/config.yaml "$@"\n' > /usr/local/bin/patchwatch-cli \
+ && chmod 0755 /usr/local/bin/patchwatch-cli \
+ && mkdir -p /data/ghidriff /data/logs
+
+WORKDIR /data
+ENTRYPOINT ["/app/entrypoint.sh"]

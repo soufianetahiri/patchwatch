@@ -264,6 +264,8 @@ async fn report_shows_synthesis_when_present() {
             summary: "Added size validation".into(),
             old_snippet: "void *p = alloc(size);".into(),
             new_snippet: "if (size > MAX) return; void *p = alloc(size);".into(),
+            suggested_name: String::new(),
+            renames: vec![],
         }],
     };
     state.db.upsert_findings("CVE-2026-23670", "win32k.sys", &da).await.unwrap();

@@ -36,6 +36,8 @@ pub struct AnalyzeReport<'a> {
     pub all_rankings: &'a [Ranking],
     pub diffed: &'a [BinaryDiffResult],
     pub synthesis: Option<&'a SynthesisResult>,
+    pub hint_checks: &'a [crate::analyze::hints::HintCheck],
+    pub web_context: &'a [crate::analyze::web_context::WebSource],
 }
 
 /// Render the analyze pipeline's per-CVE report (`report.md`) as Markdown.
@@ -63,6 +65,31 @@ pub fn render_markdown(r: &AnalyzeReport<'_>) -> String {
     for (i, rk) in r.all_rankings.iter().take(10).enumerate() {
         let _ = writeln!(s, "{}. **{}** — confidence {:.2}", i + 1, rk.filename, rk.confidence);
         let _ = writeln!(s, "   - {}", rk.reasoning);
+    }
+
+    // ── Public context ────────────────────────────────────────────────────────
+    if !r.web_context.is_empty() {
+        let _ = writeln!(s);
+        let _ = writeln!(s, "## Public context (unverified)");
+        let _ = writeln!(s);
+        for src in r.web_context {
+            let _ = writeln!(s, "- [{}]({})", src.title, src.url);
+        }
+    }
+
+    // ── Operator hint verification ────────────────────────────────────────────
+    if !r.hint_checks.is_empty() {
+        let _ = writeln!(s);
+        let _ = writeln!(s, "## Operator hint verification");
+        let _ = writeln!(s);
+        for c in r.hint_checks {
+            let status = match c.status {
+                crate::analyze::hints::HintStatus::Found => "FOUND",
+                crate::analyze::hints::HintStatus::NotDiffed => "NOT DIFFED",
+                crate::analyze::hints::HintStatus::Absent => "ABSENT",
+            };
+            let _ = writeln!(s, "- **{}** `{}` — {}", status, c.entity, c.evidence);
+        }
     }
 
     // ── Synthesis ─────────────────────────────────────────────────────────────
@@ -137,8 +164,29 @@ pub fn render_markdown(r: &AnalyzeReport<'_>) -> String {
                     "#### `{}` (relevance {:.2})",
                     finding.name, finding.relevance
                 );
+                if !finding.suggested_name.is_empty() {
+                    let _ = writeln!(s, "**Suggested name:** `{}`", finding.suggested_name);
+                }
                 let _ = writeln!(s);
                 let _ = writeln!(s, "{}", finding.summary);
+
+                if !finding.renames.is_empty() {
+                    let _ = writeln!(s);
+                    let _ = writeln!(s, "**Proposed names:**");
+                    for r in &finding.renames {
+                        let _ = writeln!(
+                            s,
+                            "- `{}` → `{}`{}",
+                            r.old,
+                            r.new,
+                            if r.rationale.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" — {}", r.rationale)
+                            }
+                        );
+                    }
+                }
 
                 if !finding.old_snippet.is_empty() || !finding.new_snippet.is_empty() {
                     let _ = writeln!(s);
@@ -283,6 +331,8 @@ mod tests {
             all_rankings: &rankings,
             diffed: &[],
             synthesis: None,
+            hint_checks: &[],
+            web_context: &[],
         };
         let md = render_markdown(&r);
         assert!(md.contains("CVE-2026-1"));

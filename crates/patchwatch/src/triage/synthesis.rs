@@ -150,8 +150,9 @@ pub fn build_synthesis_prompt(cve: &Vulnerability, inputs: &[BinaryDiffInput<'_>
           ]\n\
         }\n\
         primary_binaries: all binaries with security-relevant changes.\n\
-        ranked_functions: TOP 20 functions most likely to contain the CVE fix, \
-        ordered by score descending. ONLY include functions marked with 'code' change type. \
+        ranked_functions: TOP 15 functions most likely to contain the CVE fix, \
+        ordered by score descending. Keep each reasoning under 40 words. \
+        ONLY include functions marked with 'code' change type. \
         Omit functions with only address/refcount/length changes. \
         Score 0.0-1.0 based on name relevance to the CVE and degree of change.",
     );
@@ -165,10 +166,26 @@ impl AnthropicClient {
         inputs: &[BinaryDiffInput<'_>],
     ) -> Result<SynthesisResult> {
         let prompt = build_synthesis_prompt(cve, inputs);
-        let raw = self.complete(SYNTHESIS_SYSTEM_PROMPT, &prompt, 8192).await?;
+        let raw = self.complete(SYNTHESIS_SYSTEM_PROMPT, &prompt, 16384).await?;
         let json_start = raw.find('{').unwrap_or(0);
         let json_end = raw.rfind('}').map(|i| i + 1).unwrap_or(raw.len());
-        let env: SynthesisEnvelope = serde_json::from_str(&raw[json_start..json_end])?;
+        // A long ranked list can hit the output cap and arrive as truncated JSON.
+        // Retry once with an explicit brevity instruction instead of losing synthesis.
+        let env: SynthesisEnvelope = match serde_json::from_str(&raw[json_start..json_end]) {
+            Ok(env) => env,
+            Err(e) => {
+                tracing::warn!(%e, "synthesis JSON parse failed, retrying with a shorter answer");
+                let retry = format!(
+                    "{prompt}\n\nIMPORTANT: the previous reply was cut off. Return ONLY the JSON \
+                     object, with at most 10 ranked_functions, and keep every reasoning field \
+                     under 20 words."
+                );
+                let raw = self.complete(SYNTHESIS_SYSTEM_PROMPT, &retry, 16384).await?;
+                let start = raw.find('{').unwrap_or(0);
+                let end = raw.rfind('}').map(|i| i + 1).unwrap_or(raw.len());
+                serde_json::from_str(&raw[start..end])?
+            }
+        };
         Ok(SynthesisResult {
             per_binary: env.per_binary,
             primary_binaries: env.primary_binaries,

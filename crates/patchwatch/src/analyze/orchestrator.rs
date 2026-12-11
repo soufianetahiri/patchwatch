@@ -53,26 +53,36 @@ pub async fn analyze_cve(
     let kb_id = detail.kb_id.clone().unwrap_or_default();
     let kb_files = db.get_kb_files(&kb_id).await?;
 
-    let api_key = std::env::var(&cfg.llm.api_key_env)
-        .map_err(|_| anyhow!("env var {} not set", cfg.llm.api_key_env))?;
     // We need a fresh CVE struct for LLM prompts — pull from DB-stored raw JSON via SUG client
     // is expensive; instead, fetch it again (it's cached by reqwest).
     let sug = crate::sug::SugClient::new(&cfg.msrc.sug_base_url, &cfg.msrc.language, http.clone());
     let cve = sug.vulnerability_detail(cve_id).await?
         .ok_or_else(|| anyhow!("CVE {} not found in SUG", cve_id))?;
 
-    let an = AnthropicClient::new(
-        api_key,
-        "https://api.anthropic.com",
-        &cfg.llm.model_primary,
-        http.clone(),
-    );
+    let an = AnthropicClient::from_config(cfg, http.clone())?;
+    let mut an = an;
+    an.set_context(cve_id, &cfg.storage.base_dir.join("logs"));
+    an.set_stage("triage", &kb_id);
+
+    // Public context gathered by the platform's research stage before this run.
+    // Unverified by design: the client labels it on every prompt.
+    let web_sources = db.get_web_context(cve_id).await.unwrap_or_default();
+    if !web_sources.is_empty() {
+        info!(n = web_sources.len(), "injecting public web context");
+    }
+    an.set_public_context(&crate::analyze::web_context::render_web_context(&web_sources));
+
+    // Read the queued notes once. Triage must not consume them before the pinning
+    // step and the hint verification pass read them, so they are only taken at
+    // synthesis (after the diff set exists).
+    let pending_notes = db.peek_notes(cve_id).await.unwrap_or_default();
 
     // Run triage on-demand if the CVE was skipped during poll (below threshold).
     let rankings = {
         let existing = db.get_triage(cve_id).await?;
         if existing.is_empty() {
             info!(%cve_id, "no triage rankings in DB, running on-demand triage");
+            an.set_guidance(&pending_notes);
             let r = an.triage(&cve, &kb_id, &kb_files, "db").await?;
             db.upsert_triage(cve_id, &r).await?;
             r
@@ -81,14 +91,45 @@ pub async fn analyze_cve(
         }
     };
 
-    let wb = WinbindexClient::new(&cfg.winbindex.base_url, http.clone());
+    let wb = WinbindexClient::new(&cfg.winbindex.base_url, http.clone())
+        .with_fallback(&cfg.winbindex.fallback_base_url);
     let cache = Cache::new(&cfg.storage.base_dir);
     let max = cfg.llm.max_diff_candidates;
+
+    // Operator hints can pin a binary by name. The analyst knows the affected
+    // component from the advisory; triage only sees names and can miss it. A hinted
+    // filename present in the KB is forced to the front, ahead of the model ranking.
+    let hint_text = pending_notes.clone();
+    let re_hint = regex::Regex::new(r"(?i)\b[\w.-]+\.(dll|exe|sys|ocx|cpl)\b").expect("static regex");
+    let mut hinted: Vec<String> = Vec::new();
+    for cap in re_hint.find_iter(&hint_text) {
+        let name = cap.as_str().to_string();
+        if kb_files.iter().any(|f| f.filename.eq_ignore_ascii_case(&name))
+            && !hinted.iter().any(|h| h.eq_ignore_ascii_case(&name))
+        {
+            hinted.push(name);
+        }
+    }
 
     let mut sorted_rankings = rankings.clone();
     sorted_rankings.sort_by(|a, b| {
         b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal)
     });
+    for name in hinted.iter().rev() {
+        if let Some(r) = sorted_rankings.iter_mut().find(|r| r.filename.eq_ignore_ascii_case(name)) {
+            r.confidence = 1.0;
+            r.reasoning = format!("operator hint (pinned by analyst): {}", r.reasoning);
+        } else {
+            sorted_rankings.insert(0, crate::triage::Ranking {
+                filename: name.clone(),
+                confidence: 1.0,
+                reasoning: "operator hint (pinned by analyst)".to_string(),
+            });
+        }
+    }
+    if !hinted.is_empty() {
+        info!(?hinted, "operator hints pinned binaries for diffing");
+    }
 
     let candidates: Vec<String> = if let Some(b) = override_binary {
         vec![b.to_string()]
@@ -112,12 +153,25 @@ pub async fn analyze_cve(
             break;
         }
         info!(%filename, "trying winbindex");
-        let map = match wb.fetch_file_data(filename).await {
+        let mut map = match wb.fetch_file_data(filename).await {
             Ok(m) => m,
             Err(e) => {
-                warn!(%filename, %e, "winbindex fetch failed, skipping");
-                skipped.push(format!("{} (winbindex fetch failed: {})", filename, e));
-                continue;
+                // The local mirror can be stale or missing a file; try the public site.
+                let mut recovered = None;
+                if let Some(base) = wb.fallback_base() {
+                    if let Ok(m) = wb.fetch_file_data_from(base, filename).await {
+                        info!(%filename, base, "local mirror failed, using public winbindex");
+                        recovered = Some(m);
+                    }
+                }
+                match recovered {
+                    Some(m) => m,
+                    None => {
+                        warn!(%filename, %e, "winbindex fetch failed, skipping");
+                        skipped.push(format!("{} (winbindex fetch failed: {})", filename, e));
+                        continue;
+                    }
+                }
             }
         };
 
@@ -126,14 +180,35 @@ pub async fn analyze_cve(
             .find(|f| f.filename.eq_ignore_ascii_case(filename))
             .map(|f| f.version.as_str());
 
-        let pair = match select_pair(&map, &kb_id, Arch::X64, kb_version) {
-            Some(p) => p,
-            None => {
-                warn!(%filename, "no pair in winbindex, skipping");
-                skipped.push(format!("{} (no winbindex pair found)", filename));
-                continue;
-            }
+        // Prefer x64, then x86: some IIS modules only ship as 32-bit.
+        let pick = |m: &std::collections::HashMap<String, crate::winbindex::types::WinbindexEntry>| {
+            select_pair(m, &kb_id, Arch::X64, kb_version)
+                .map(|p| (p, Arch::X64))
+                .or_else(|| select_pair(m, &kb_id, Arch::X86, kb_version).map(|p| (p, Arch::X86)))
         };
+        let mut pair = pick(&map);
+        if pair.is_none() {
+            if let Some(base) = wb.fallback_base() {
+                match wb.fetch_file_data_from(base, filename).await {
+                    Ok(m2) => {
+                        if let Some(p) = pick(&m2) {
+                            info!(%filename, base, "pair found on public winbindex fallback");
+                            map = m2;
+                            pair = Some(p);
+                        }
+                    }
+                    Err(e) => warn!(%filename, %e, "public winbindex fallback failed"),
+                }
+            }
+        }
+        let Some((pair, pair_arch)) = pair else {
+            warn!(%filename, "no pair in winbindex, skipping");
+            skipped.push(format!("{} (no winbindex pair found)", filename));
+            continue;
+        };
+        if pair_arch != Arch::X64 {
+            info!(%filename, arch = ?pair_arch, "using non-x64 pair");
+        }
         info!(%filename, confidence = ?pair.confidence, "selected pair");
 
         let post = match wb.download_entry(filename, &pair.patched, &cache).await {
@@ -220,7 +295,37 @@ pub async fn analyze_cve(
         );
     }
 
-    // 5. Synthesis pass
+    // 5. Verify operator hints against the data this run produced. A hint is a
+    // hypothesis: record FOUND/ABSENT/NOT DIFFED deterministically so neither the
+    // report nor the model can silently adopt a name that is not in the patch.
+    let hint_checks;
+    let hint_block = {
+        // Use every note for this CVE: a consumed note is still a claim to verify,
+        // and re-runs must keep reporting it.
+        let notes = db.get_all_notes(cve_id).await.unwrap_or_default();
+        let kb_names: Vec<String> = kb_files.iter().map(|f| f.filename.clone()).collect();
+        let views: Vec<crate::analyze::hints::DiffedBinary<'_>> = diffed
+            .iter()
+            .map(|d| crate::analyze::hints::DiffedBinary {
+                name: &d.filename,
+                index: d.diff_index.as_ref(),
+                summary: d.diff_summary.as_ref(),
+            })
+            .collect();
+        let checks = crate::analyze::hints::verify_hints(&notes, &views, &skipped, &kb_names);
+        if !checks.is_empty() {
+            let absent = checks
+                .iter()
+                .filter(|c| c.status == crate::analyze::hints::HintStatus::Absent)
+                .count();
+            info!(n = checks.len(), absent, "verified operator hints against the diff set");
+            db.replace_hint_checks(cve_id, &checks).await?;
+        }
+        hint_checks = checks;
+        crate::analyze::hints::render_verification_block(&hint_checks)
+    };
+
+    // 6. Synthesis pass
     set_status("synthesizing").await?;
     info!(%cve_id, "ORCHESTRATOR step 5: synthesis");
     let synthesis_inputs: Vec<BinaryDiffInput<'_>> = diffed.iter().map(|d| BinaryDiffInput {
@@ -231,6 +336,15 @@ pub async fn analyze_cve(
         diff_failed: d.diff_failed(),
     }).collect();
 
+    an.set_stage("synthesis", "ranked binaries");
+    let guidance = db.take_notes(cve_id).await.unwrap_or_default();
+    let operator_context = match (guidance.trim(), hint_block.trim()) {
+        ("", "") => String::new(),
+        ("", block) => block.to_string(),
+        (notes, "") => notes.to_string(),
+        (notes, block) => format!("{}\n\n{}", notes, block),
+    };
+    an.set_guidance(&operator_context);
     let synthesis = match an.synthesize(&cve, &synthesis_inputs).await {
         Ok(s) => {
             info!(primary = ?s.primary_binaries, n_ranked = s.ranked_functions.len(), "synthesis complete");
@@ -262,6 +376,8 @@ pub async fn analyze_cve(
             );
             if functions.is_empty() { continue; }
             info!(filename = %d.filename, n = functions.len(), "deep analysis");
+            an.set_stage("deep-analysis", &d.filename);
+            an.set_guidance(&operator_context);
             match an.deep_analyze(&cve, &d.filename, &functions).await {
                 Ok(da) => {
                     n_findings += da.findings.len();
@@ -292,12 +408,15 @@ pub async fn analyze_cve(
         all_rankings: &sorted_rankings,
         diffed: &diffed,
         synthesis: synthesis.as_ref(),
+        hint_checks: &hint_checks,
+        web_context: &web_sources,
     };
     let md = render_markdown(&report);
     let out_dir = cfg.storage.base_dir.join("reports").join(cve_id);
     std::fs::create_dir_all(&out_dir)?;
     let report_path = out_dir.join("report.md");
     std::fs::write(&report_path, &md)?;
+    db.set_diff_job_report_path(job_id, &report_path.to_string_lossy()).await?;
     info!(report_path = %report_path.display(), "wrote report");
 
     let pc = crate::report::PocsmithContext::from_report(&report);
