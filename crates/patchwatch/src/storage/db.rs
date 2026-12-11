@@ -591,6 +591,7 @@ impl Db {
     /// Replace the stored hint verdicts for a CVE with the current run's results.
     pub async fn replace_hint_checks(
         &self,
+        job_id: i64,
         cve_id: &str,
         checks: &[crate::analyze::hints::HintCheck],
     ) -> Result<()> {
@@ -609,14 +610,14 @@ impl Db {
         let now = chrono::Utc::now().to_rfc3339();
         self.with_conn(move |c| {
             let tx = c.transaction()?;
-            tx.execute("DELETE FROM hint_checks WHERE cve_id = ?1", [&cve_id])?;
+            tx.execute("DELETE FROM hint_checks WHERE job_id = ?1", [job_id])?;
             {
                 let mut stmt = tx.prepare(
-                    "INSERT INTO hint_checks (cve_id, entity, kind, status, evidence, created_at) \
-                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    "INSERT INTO hint_checks (job_id, cve_id, entity, kind, status, evidence, created_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 )?;
                 for (entity, kind, status, evidence) in &rows {
-                    stmt.execute(rusqlite::params![cve_id, entity, kind, status, evidence, now])?;
+                    stmt.execute(rusqlite::params![job_id, cve_id, entity, kind, status, evidence, now])?;
                 }
             }
             tx.commit()?;
@@ -635,7 +636,7 @@ impl Db {
         self.with_conn(move |c| {
             let mut stmt = c.prepare(
                 "SELECT entity, kind, status, COALESCE(evidence,'') \
-                 FROM hint_checks WHERE cve_id = ?1 ORDER BY id",
+                 FROM hint_checks                  WHERE job_id = (SELECT COALESCE(MAX(id),0) FROM diff_jobs WHERE cve_id = ?1) ORDER BY id",
             )?;
             let rows = stmt.query_map([&cve_id], |row| {
                 Ok((
@@ -687,8 +688,8 @@ impl Db {
                 "INSERT INTO cve_synthesis \
                  (cve_id, diff_job_id, primary_binaries_json, overall_summary, ranked_functions_json, created_at) \
                  VALUES (?1,?2,?3,?4,?5,?6) \
-                 ON CONFLICT(cve_id) DO UPDATE SET \
-                   diff_job_id=excluded.diff_job_id, primary_binaries_json=excluded.primary_binaries_json, \
+                 ON CONFLICT(diff_job_id) DO UPDATE SET \
+                   primary_binaries_json=excluded.primary_binaries_json, \
                    overall_summary=excluded.overall_summary, ranked_functions_json=excluded.ranked_functions_json, \
                    created_at=excluded.created_at",
                 rusqlite::params![cve_id, job_id, primary_json, summary, ranked_json, now],
@@ -700,6 +701,7 @@ impl Db {
 
     pub async fn upsert_synthesis_binaries(
         &self,
+        job_id: i64,
         cve_id: &str,
         per_binary: &[BinaryAssessment],
     ) -> Result<()> {
@@ -710,15 +712,15 @@ impl Db {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO cve_synthesis_binaries \
-                     (cve_id, filename, security_relevant, confidence, reasoning) \
-                     VALUES (?1,?2,?3,?4,?5) \
-                     ON CONFLICT(cve_id, filename) DO UPDATE SET \
+                     (job_id, cve_id, filename, security_relevant, confidence, reasoning) \
+                     VALUES (?1,?2,?3,?4,?5,?6) \
+                     ON CONFLICT(job_id, filename) DO UPDATE SET \
                        security_relevant=excluded.security_relevant, \
                        confidence=excluded.confidence, reasoning=excluded.reasoning",
                 )?;
                 for b in &per_binary {
                     stmt.execute(rusqlite::params![
-                        cve_id, b.filename,
+                        job_id, cve_id, b.filename,
                         if b.security_relevant { 1i64 } else { 0 },
                         b.confidence, b.reasoning
                     ])?;
@@ -736,7 +738,7 @@ impl Db {
             let mut stmt = c.prepare(
                 "SELECT cve_id, diff_job_id, primary_binaries_json, overall_summary, \
                  ranked_functions_json, created_at \
-                 FROM cve_synthesis WHERE cve_id = ?1",
+                 FROM cve_synthesis                  WHERE diff_job_id = (SELECT COALESCE(MAX(id),0) FROM diff_jobs WHERE cve_id = ?1)",
             )?;
             let mut rows = stmt.query_map([&cve_id], |row| {
                 Ok(SynthesisRow {
@@ -760,6 +762,7 @@ impl Db {
 
     pub async fn upsert_findings(
         &self,
+        job_id: i64,
         cve_id: &str,
         filename: &str,
         da: &DeepAnalysisResult,
@@ -780,10 +783,10 @@ impl Db {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO function_findings \
-                     (cve_id, filename, function_name, relevance, summary, old_snippet, \
+                     (job_id, cve_id, filename, function_name, relevance, summary, old_snippet, \
                       new_snippet, patch_summary, suggested_name, renames_json, created_at) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) \
-                     ON CONFLICT(cve_id, filename, function_name) DO UPDATE SET \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                     ON CONFLICT(job_id, filename, function_name) DO UPDATE SET \
                        relevance=excluded.relevance, summary=excluded.summary, \
                        old_snippet=excluded.old_snippet, new_snippet=excluded.new_snippet, \
                        patch_summary=excluded.patch_summary, \
@@ -792,7 +795,7 @@ impl Db {
                 )?;
                 for (i, f) in findings.iter().enumerate() {
                     stmt.execute(rusqlite::params![
-                        cve_id, filename, f.name, f.relevance, f.summary,
+                        job_id, cve_id, filename, f.name, f.relevance, f.summary,
                         f.old_snippet, f.new_snippet, patch_summary,
                         f.suggested_name, renames_json[i], now
                     ])?;
@@ -812,7 +815,7 @@ impl Db {
                  old_snippet, new_snippet, patch_summary, \
                  COALESCE(suggested_name,''), COALESCE(renames_json,'[]') \
                  FROM function_findings \
-                 WHERE cve_id = ?1 \
+                 WHERE job_id = (SELECT COALESCE(MAX(id),0) FROM diff_jobs WHERE cve_id = ?1) \
                  ORDER BY filename, relevance DESC",
             )?;
             let rows = stmt.query_map([&cve_id], |row| {
@@ -841,20 +844,12 @@ impl Db {
         let cve_id = cve_id.to_owned();
         let now = chrono::Utc::now().to_rfc3339();
         self.with_conn(move |c| {
+            // Every analysis run is its own task: always insert a new row.
             c.execute(
-                "INSERT INTO diff_jobs (cve_id, status, started_at) VALUES (?1, 'queued', ?2) \
-                 ON CONFLICT(cve_id) DO UPDATE SET \
-                   status='queued', started_at=?2, finished_at=NULL, error=NULL, \
-                   report_path=NULL, ghidriff_output_dir=NULL",
+                "INSERT INTO diff_jobs (cve_id, status, started_at) VALUES (?1, 'queued', ?2)",
                 rusqlite::params![cve_id, now],
             )?;
-            // last_insert_rowid() returns 0 on a fresh connection when the upsert takes the
-            // ON CONFLICT DO UPDATE path (pre-SQLite 3.38 behavior). Query by cve_id instead.
-            c.query_row(
-                "SELECT id FROM diff_jobs WHERE cve_id = ?1",
-                rusqlite::params![cve_id],
-                |row| row.get(0),
-            )
+            Ok(c.last_insert_rowid())
         })
         .await
     }
@@ -1091,7 +1086,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_diff_job_upsert_returns_existing_id() {
+    async fn create_diff_job_returns_a_new_run_each_time() {
         let db = Db::open_in_memory_async().await.expect("open");
         let cve = crate::sug::types::Vulnerability {
             cve_number: "CVE-2026-33333".into(),
@@ -1105,8 +1100,9 @@ mod tests {
         let first_id = db.create_diff_job("CVE-2026-33333").await.unwrap();
         assert!(first_id > 0);
         db.update_diff_job_status(first_id, "done", None).await.unwrap();
-        // Re-trigger: ON CONFLICT DO UPDATE path must return the same (non-zero) id.
+        // Every analyze click is a new task, so the id must change.
         let second_id = db.create_diff_job("CVE-2026-33333").await.unwrap();
-        assert_eq!(second_id, first_id);
+        assert_ne!(second_id, first_id);
+        assert!(second_id > first_id);
     }
 }

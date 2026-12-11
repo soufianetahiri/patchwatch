@@ -163,6 +163,26 @@ impl AnthropicClient {
         *self.target.lock().unwrap() = target.to_string();
     }
 
+    /// Marks the start of an analyze run in the step log. The UI shows only the
+    /// steps after the newest marker, so a re-run does not mix in old reasoning
+    /// (for example a triage performed against a truncated file list).
+    pub fn mark_run(&self, job_id: i64) {
+        let Some(path) = self.log_path.as_ref() else {
+            return;
+        };
+        let entry = serde_json::json!({
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "event": "run-start",
+            "job_id": job_id,
+        });
+        if let Ok(line) = serde_json::to_string(&entry) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
     /// Operator guidance is appended to the system prompt of the next call(s).
     pub fn set_guidance(&self, guidance: &str) {
         *self.guidance.lock().unwrap() = guidance.to_string();

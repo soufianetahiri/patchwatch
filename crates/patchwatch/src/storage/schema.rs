@@ -58,8 +58,8 @@ CREATE TABLE IF NOT EXISTS cve_triage (
   PRIMARY KEY (cve_id, filename)
 );
 
--- One row per CVE-scoped diff run.  Fans out internally over all primary
--- binaries; per-pair ghidriff outputs live under ghidriff_output_dir.
+-- One row per analyze run. A CVE can be analyzed many times; each run keeps its
+-- own synthesis, findings and hint verdicts.
 CREATE TABLE IF NOT EXISTS diff_jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   cve_id TEXT NOT NULL,
@@ -71,32 +71,33 @@ CREATE TABLE IF NOT EXISTS diff_jobs (
   error TEXT,
   report_path TEXT,
   ghidriff_output_dir TEXT,
-  created_by TEXT,
-  UNIQUE (cve_id)
+  created_by TEXT
 );
 
--- Stage 1 LLM synthesis output (one row per CVE)
+-- Stage 1 LLM synthesis output (one row per run)
 CREATE TABLE IF NOT EXISTS cve_synthesis (
-  cve_id TEXT PRIMARY KEY,
-  diff_job_id INTEGER REFERENCES diff_jobs(id),
+  cve_id TEXT,
+  diff_job_id INTEGER PRIMARY KEY,
   primary_binaries_json TEXT,
   overall_summary TEXT,
   ranked_functions_json TEXT,
   created_at TEXT
 );
 
--- Per-binary assessment from synthesis (one row per (cve, binary))
+-- Per-binary assessment from synthesis (one row per (run, binary))
 CREATE TABLE IF NOT EXISTS cve_synthesis_binaries (
+  job_id INTEGER NOT NULL DEFAULT 0,
   cve_id TEXT,
   filename TEXT,
   security_relevant INTEGER,
   confidence REAL,
   reasoning TEXT,
-  PRIMARY KEY (cve_id, filename)
+  PRIMARY KEY (job_id, filename)
 );
 
--- Stage 2 LLM deep-analysis findings (one row per (cve, binary, function))
+-- Stage 2 LLM deep-analysis findings (one row per (run, binary, function))
 CREATE TABLE IF NOT EXISTS function_findings (
+  job_id INTEGER NOT NULL DEFAULT 0,
   cve_id TEXT,
   filename TEXT,
   function_name TEXT,
@@ -108,7 +109,7 @@ CREATE TABLE IF NOT EXISTS function_findings (
   suggested_name TEXT,
   renames_json TEXT,
   created_at TEXT,
-  PRIMARY KEY (cve_id, filename, function_name)
+  PRIMARY KEY (job_id, filename, function_name)
 );
 
 -- Analyst guidance queued while a run is in progress. The pipeline consumes the
@@ -129,6 +130,7 @@ CREATE INDEX IF NOT EXISTS idx_operator_notes_pending
 -- binary that was never diffed. Rewritten on every analyze pass.
 CREATE TABLE IF NOT EXISTS hint_checks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id INTEGER NOT NULL DEFAULT 0,
   cve_id TEXT NOT NULL,
   entity TEXT NOT NULL,
   kind TEXT NOT NULL,

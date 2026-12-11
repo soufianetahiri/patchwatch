@@ -63,6 +63,7 @@ pub async fn analyze_cve(
     let mut an = an;
     an.set_context(cve_id, &cfg.storage.base_dir.join("logs"));
     an.set_stage("triage", &kb_id);
+    an.mark_run(job_id);
 
     // Public context gathered by the platform's research stage before this run.
     // Unverified by design: the client labels it on every prompt.
@@ -319,7 +320,7 @@ pub async fn analyze_cve(
                 .filter(|c| c.status == crate::analyze::hints::HintStatus::Absent)
                 .count();
             info!(n = checks.len(), absent, "verified operator hints against the diff set");
-            db.replace_hint_checks(cve_id, &checks).await?;
+            db.replace_hint_checks(job_id, cve_id, &checks).await?;
         }
         hint_checks = checks;
         crate::analyze::hints::render_verification_block(&hint_checks)
@@ -349,7 +350,7 @@ pub async fn analyze_cve(
         Ok(s) => {
             info!(primary = ?s.primary_binaries, n_ranked = s.ranked_functions.len(), "synthesis complete");
             db.upsert_synthesis(cve_id, job_id, &s).await?;
-            db.upsert_synthesis_binaries(cve_id, &s.per_binary).await?;
+            db.upsert_synthesis_binaries(job_id, cve_id, &s.per_binary).await?;
             Some(s)
         }
         Err(e) => {
@@ -381,7 +382,7 @@ pub async fn analyze_cve(
             match an.deep_analyze(&cve, &d.filename, &functions).await {
                 Ok(da) => {
                     n_findings += da.findings.len();
-                    db.upsert_findings(cve_id, &d.filename, &da).await?;
+                    db.upsert_findings(job_id, cve_id, &d.filename, &da).await?;
                     d.deep_analysis = Some(da);
                 }
                 Err(e) => { warn!(filename = %d.filename, %e, "deep analysis failed"); }
@@ -412,7 +413,14 @@ pub async fn analyze_cve(
         web_context: &web_sources,
     };
     let md = render_markdown(&report);
-    let out_dir = cfg.storage.base_dir.join("reports").join(cve_id);
+    // Each run keeps its own report; the newest copy also lands at the legacy path
+    // so export-poc-context and older integrations keep working.
+    let out_dir = cfg
+        .storage
+        .base_dir
+        .join("reports")
+        .join(cve_id)
+        .join(format!("run-{job_id}"));
     std::fs::create_dir_all(&out_dir)?;
     let report_path = out_dir.join("report.md");
     std::fs::write(&report_path, &md)?;
@@ -424,6 +432,11 @@ pub async fn analyze_cve(
     let pc_json = serde_json::to_string_pretty(&pc)?;
     std::fs::write(&json_path, pc_json)?;
     info!(json_path = %json_path.display(), "wrote pocsmith context json");
+
+    let legacy = cfg.storage.base_dir.join("reports").join(cve_id);
+    std::fs::create_dir_all(&legacy)?;
+    let _ = std::fs::copy(&report_path, legacy.join("report.md"));
+    let _ = std::fs::copy(&json_path, legacy.join("report.json"));
 
     let n_diffed = diffed.len();
     db.update_diff_job_status(job_id, "done", None).await?;

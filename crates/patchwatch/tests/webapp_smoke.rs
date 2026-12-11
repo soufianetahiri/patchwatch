@@ -268,7 +268,7 @@ async fn report_shows_synthesis_when_present() {
             renames: vec![],
         }],
     };
-    state.db.upsert_findings("CVE-2026-23670", "win32k.sys", &da).await.unwrap();
+    state.db.upsert_findings(job_id, "CVE-2026-23670", "win32k.sys", &da).await.unwrap();
 
     let app = build_router(state);
     let resp = app
